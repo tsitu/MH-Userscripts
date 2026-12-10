@@ -11,51 +11,67 @@
 (function () {
   const originalOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function () {
+    if (this._ssHelperAttached) {
+      return originalOpen.apply(this, arguments);
+    }
+    this._ssHelperAttached = true;
     this.addEventListener("load", function () {
       if (
+        this.responseURL &&
         this.responseURL.indexOf(
           "mousehuntgame.com/managers/ajax/events/snowball_showdown.php"
         ) >= 0
       ) {
-        console.group("Snowball Showdown Helper");
-        let game;
-        try {
-          game = JSON.parse(this.responseText)["snowball_showdown_game"];
-          if (game["is_active"] == true && !game["is_complete"]) {
-            if (game["num_snowballs"] > 0) {
-              parseBoard(game);
-            } else {
-              console.log("You are out of Throwable Snowballs!");
-            }
-          } else if (game["is_active"] === true && game["is_complete"]) {
-            displayStats(game.board_rows);
-          } else {
-            console.log("Board is inactive");
-          }
-        } catch (error) {
-          console.log("Failed to process server response");
-          console.error(error.stack);
-        }
-        console.groupEnd("Snowball Showdown Helper");
+        // Defer so MouseHunt's own XHR callback updates the board DOM first.
+        setTimeout(handleResponse, 0, this.responseText);
       }
     });
-    originalOpen.apply(this, arguments);
+    return originalOpen.apply(this, arguments);
   };
+
+  function handleResponse(responseText) {
+    console.group("Snowball Showdown Helper");
+    try {
+      const parsed = JSON.parse(responseText);
+      const game = parsed && parsed["snowball_showdown_game"];
+      if (!game) {
+        console.log("No snowball_showdown_game in response");
+      } else if (game["is_active"] && !game["is_complete"]) {
+        if (game["num_snowballs"] > 0) {
+          parseBoard(game);
+        } else {
+          console.log("You are out of Throwable Snowballs!");
+        }
+      } else if (game["is_active"] && game["is_complete"]) {
+        displayStats(game.board_rows);
+      } else {
+        console.log("Board is inactive");
+      }
+    } catch (error) {
+      console.log("Failed to process server response");
+      console.error(error.stack || error);
+    }
+    console.groupEnd("Snowball Showdown Helper");
+  }
 
   /**
    * Main function to process overall game state
    * @param {object} game Parsed response from snowball_showdown.php
    */
   function parseBoard(game) {
+    console.time("Duration");
+    try {
+      parseBoardImpl(game);
+    } finally {
+      console.timeEnd("Duration");
+    }
+  }
+
+  function parseBoardImpl(game) {
     const board = game.board_rows;
     const currentShapes = game.rewards
-      .filter(el => {
-        if (el.status !== "complete") {
-          return el;
-        }
-      })
+      .filter(el => el.status !== "complete")
       .map(el => el.name);
-    console.time("Duration");
 
     // console.log(board);
     console.log(currentShapes);
@@ -84,8 +100,14 @@
     /**
      * Superpose remaining shape possibility boards
      */
+    let hasUnknownShape = false;
     const sumBoard = generateEmptyGameBoard(0);
     for (let shape of currentShapes) {
+      if (!allShapes[shape]) {
+        console.warn(`Unknown Snowball Showdown shape: ${shape}`);
+        hasUnknownShape = true;
+        continue;
+      }
       const scored = generateScoredBoard(boardState, shape);
       for (let i = 0; i < 6; i++) {
         for (let j = 0; j < 11; j++) {
@@ -118,7 +140,7 @@
         if (score > highScore[0]) {
           highScore[0] = score;
           highScore[1] = [dataVal];
-        } else if (score === highScore[0]) {
+        } else if (score > 0 && score === highScore[0]) {
           highScore[1].push(dataVal);
         }
 
@@ -134,13 +156,28 @@
     /**
      * Place suggestion(s) onto UI
      */
+    const tilesLayer = document.querySelector(
+      ".snowballShowdownView-layer.tiles"
+    );
+    if (!tilesLayer) {
+      console.warn("Snowball Showdown tiles layer not found in DOM");
+      displayStats(board);
+      return;
+    }
+
+    // Clear any existing targets before rendering new ones
+    tilesLayer.querySelectorAll(".snowball-tile-target").forEach(node => {
+      node.remove();
+    });
+
     // Inject tile titles with "Score: #"
     for (let i = 1; i < 67; i++) {
-      const tile = document
-        .querySelector(".snowballShowdownView-layer.tiles")
-        .querySelector(
-          `.snowballShowdownView-board-row-cell[data-index="${i}"]`
-        );
+      const tile = tilesLayer.querySelector(
+        `.snowballShowdownView-board-row-cell[data-index="${i}"]`
+      );
+      if (!tile) {
+        continue;
+      }
       tile.setAttribute(
         "title",
         `Score: ${parseFloat(scoreArray[i - 1].toFixed(2))}`
@@ -149,7 +186,10 @@
       // Remove existing targets and score titles when an "available" tile is clicked
       if (tile.getAttribute("tsitu-click-listener") !== "true") {
         tile.addEventListener("click", function () {
-          if (tile.className.indexOf("available") >= 0) {
+          if (
+            tile.classList.contains("available") &&
+            tile.classList.contains("busy")
+          ) {
             document.querySelectorAll(".snowball-tile-target").forEach(node => {
               node.remove();
             });
@@ -160,11 +200,9 @@
               .forEach(node => {
                 node.removeAttribute("title");
               });
-          }
 
-          // Reset disabled class if user overrode indicator and clicked anyway
-          if (tile.className.indexOf("disabled") >= 0) {
-            tile.classList.toggle("disabled");
+            // Reset disabled class if user overrode indicator and clicked anyway
+            tile.classList.remove("disabled");
           }
         });
         tile.setAttribute("tsitu-click-listener", "true");
@@ -173,11 +211,9 @@
 
     // Add targeting overlay for high scores
     for (let i = 0; i < highScore[1].length; i++) {
-      const tile = document
-        .querySelector(".snowballShowdownView-layer.tiles")
-        .querySelector(
-          `.snowballShowdownView-board-row-cell[data-index="${highScore[1][i]}"]`
-        );
+      const tile = tilesLayer.querySelector(
+        `.snowballShowdownView-board-row-cell[data-index="${highScore[1][i]}"]`
+      );
 
       if (tile) {
         // Inject "o" target(s) into UI
@@ -192,24 +228,22 @@
       }
     }
 
-    // Mark guaranteed no hit tiles
-    for (let el of noHits) {
-      const tile = document
-        .querySelector(".snowballShowdownView-layer.tiles")
-        .querySelector(
-          `.snowballShowdownView-board-row-cell[data-index="${el}"]`
-        );
+    displayStats(board);
 
-      if (tile && tile.className.indexOf("available") >= 0) {
-        if (!tile.classList.contains("disabled")) {
-          tile.classList.toggle("disabled");
-          tile.style.pointerEvents = "auto";
-        }
+    // Mark guaranteed no hit tiles (skip if an unknown shape was omitted)
+    if (hasUnknownShape) {
+      return;
+    }
+    for (let el of noHits) {
+      const tile = tilesLayer.querySelector(
+        `.snowballShowdownView-board-row-cell[data-index="${el}"]`
+      );
+
+      if (tile && tile.classList.contains("available")) {
+        tile.classList.add("disabled");
+        tile.style.pointerEvents = "auto";
       }
     }
-
-    displayStats(board);
-    console.timeEnd("Duration");
   }
 
   /**
@@ -237,6 +271,9 @@
 
     // Snowball stats on top left of game UI
     const mainTitle = document.querySelector(".snowballShowdownView-title");
+    if (!mainTitle) {
+      return;
+    }
     const leftSpan = document.createElement("span");
     leftSpan.id = "title-span-data";
     leftSpan.textContent = `Hits:        ${countHit}\r\nMisses:   ${countMiss}\r\nTotal:      ${
@@ -1155,6 +1192,10 @@
    */
   function generateScoredBoard(board, shapeName) {
     const shape = allShapes[shapeName];
+    if (!shape) {
+      console.warn(`Unknown Snowball Showdown shape: ${shapeName}`);
+      return generateEmptyGameBoard(0);
+    }
     const masterValueTrack = [];
     const masterHitCounter = [];
 
@@ -1292,6 +1333,9 @@
 
     // Paul's modified weighting algorithm (based on remaining patterns)
     // https://www.mousehuntgame.com/forum/showthread.php?136423-Snowball-Showndown-Minigame-Probability-Spreadsheet&p=1421247&viewfull=1#post1421247
+    if (patternCount === 0) {
+      return scoreBoard;
+    }
     return scoreBoard.map(row =>
       row.map(col => {
         return (col / (patternCount / (maxThreshold[shapeName] + 1))) * 5;
@@ -1331,18 +1375,10 @@
    * @return {object}
    */
   function getArrayIndex(value) {
-    let posX = (value % 11) - 1;
-    let posY = Math.floor(value / 11);
-
-    // Right-most column is a special case
-    if (value % 11 === 0) {
-      posX = 10;
-      posY = Math.floor(value / 11) - 1;
-    }
-
+    const idx = value - 1;
     return {
-      x: posX,
-      y: posY
+      x: idx % 11,
+      y: Math.floor(idx / 11)
     };
   }
 })();
